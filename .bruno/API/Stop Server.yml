@@ -1,0 +1,15 @@
+info:
+  name: Stop Server
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{global.base-url.mc-server-state-manager}}/stop"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

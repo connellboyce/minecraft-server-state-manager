@@ -1,0 +1,15 @@
+info:
+  name: Start Server
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{global.base-url.mc-server-state-manager}}/start"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
