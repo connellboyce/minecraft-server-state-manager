@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Minecraft Server State Manager — starts/stops an EC2-hosted Minecraft
+  server on demand and auto-shuts it down via an EventBridge Scheduler
+  schedule when no players are online.
+
+Parameters:
+  InstanceId:
+    Type: String
+    Description: EC2 instance ID of the Minecraft server.
+  ServerIp:
+    Type: String
+    Description: Public IP or DNS name used to query the Minecraft server's status.
+  QueryPort:
+    Type: Number
+    Default: 25565
+    Description: Minecraft server query port (requires query.enabled=true in server.properties).
+  ScheduleName:
+    Type: String
+    Default: minecraft-uptime-check
+    Description: >
+      Name of the EventBridge Scheduler schedule. Kept fixed/known (rather than
+      letting CloudFormation auto-generate a name) so the function's IAM policy
+      and the schedule's invocation role can reference each other's ARNs
+      without creating a circular resource dependency.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 10
+    MemorySize: 128
+
+Resources:
+  McStatusLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-mcstatus"
+      ContentUri: layers/mcstatus
+      CompatibleRuntimes:
+        - python3.13
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+
+  StateManagerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-state-manager"
+      CodeUri: functions/state_manager/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref McStatusLayer
+      FunctionUrlConfig:
+        AuthType: NONE
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref InstanceId
+          RULE_NAME: !Ref ScheduleName
+          SERVER_IP: !Ref ServerIp
+          QUERY_PORT: !Ref QueryPort
+          SCHEDULE_ROLE: !GetAtt ScheduleInvocationRole.Arn
+      Policies:
+        - Statement:
+            - Sid: DescribeAnyInstance
+              Effect: Allow
+              Action: ec2:DescribeInstances
+              Resource: "*"
+            - Sid: StartStopThisInstanceOnly
+              Effect: Allow
+              Action:
+                - ec2:StartInstances
+                - ec2:StopInstances
+              Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}"
+            - Sid: ManageThisScheduleOnly
+              Effect: Allow
+              Action:
+                - scheduler:GetSchedule
+                - scheduler:UpdateSchedule
+              Resource: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${ScheduleName}"
+            - Sid: PassScheduleInvocationRole
+              Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt ScheduleInvocationRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: scheduler.amazonaws.com
+
+  ScheduleInvocationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeStateManagerFunction
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-state-manager"
+
+  UptimeSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Ref ScheduleName
+      Description: Periodic check that stops the Minecraft server when no players are online.
+      # Baseline only. The app toggles this ENABLED/DISABLED at runtime via
+      # scheduler:UpdateSchedule. NOTE: any `sam deploy` that changes a property
+      # in THIS resource block will re-issue UpdateSchedule with the full
+      # payload below, resetting State back to DISABLED even mid-session. See
+      # README for the recommended runbook (hit /stop before such a deploy).
+      State: DISABLED
+      ScheduleExpression: "rate(1 hour)"
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt StateManagerFunction.Arn
+        RoleArn: !GetAtt ScheduleInvocationRole.Arn
+        Input: '{"rawPath": "/manage-state"}'
+
+Outputs:
+  FunctionUrl:
+    Description: Public Lambda Function URL
+    Value: !GetAtt StateManagerFunctionUrl.FunctionUrl
+  ScheduleArn:
+    Description: ARN of the EventBridge Scheduler schedule
+    Value: !GetAtt UptimeSchedule.Arn
