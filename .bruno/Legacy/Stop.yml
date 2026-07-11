@@ -1,11 +1,11 @@
 info:
-  name: Start Server
+  name: Stop
   type: http
   seq: 2
 
 http:
-  method: POST
-  url: "{{global.base-url.mc-server-state-manager}}/start"
+  method: GET
+  url: https://juir6bkjkivo7p7mvyc6cvx4xy0tklrw.lambda-url.us-east-1.on.aws/stop
   auth: inherit
 
 settings:

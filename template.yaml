@@ -24,6 +24,25 @@ Parameters:
       letting CloudFormation auto-generate a name) so the function's IAM policy
       and the schedule's invocation role can reference each other's ARNs
       without creating a circular resource dependency.
+  OidcIssuer:
+    Type: String
+    Default: https://auth.connellboyce.com
+    Description: Issuer URL of the OAuth authorization server (must exactly match the `issuer` claim in issued JWTs).
+  ReadScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:server:state#read"
+    Description: Required scope for GET /api/v2/server.
+  WriteScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:server:state#write"
+    Description: Required scope for PUT /api/v2/server.
+  AudienceList:
+    Type: CommaDelimitedList
+    Default: "mc-dash,mc-state-manager"
+    Description: >
+      Allowed `aud` values for the JWT authorizer (OR-matched — a token is
+      valid if its `aud` matches any one entry). Add further values here
+      later without invalidating tokens already using an existing audience.
 
 Globals:
   Function:
@@ -43,6 +62,18 @@ Resources:
     Metadata:
       BuildMethod: python3.13
 
+  ServerHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        Authorizers:
+          OAuthAuthorizer:
+            JwtConfiguration:
+              Issuer: !Ref OidcIssuer
+              Audience: !Ref AudienceList
+            IdentitySource: "$request.header.Authorization"
+        DefaultAuthorizer: OAuthAuthorizer
+
   StateManagerFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -51,8 +82,25 @@ Resources:
       Handler: app.lambda_handler
       Layers:
         - !Ref McStatusLayer
-      FunctionUrlConfig:
-        AuthType: NONE
+      Events:
+        GetServerState:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v2/server
+            Method: get
+            Auth:
+              AuthorizationScopes:
+                - !Ref ReadScope
+        SetServerState:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v2/server
+            Method: put
+            Auth:
+              AuthorizationScopes:
+                - !Ref WriteScope
       Environment:
         Variables:
           INSTANCE_ID: !Ref InstanceId
@@ -122,12 +170,12 @@ Resources:
       Target:
         Arn: !GetAtt StateManagerFunction.Arn
         RoleArn: !GetAtt ScheduleInvocationRole.Arn
-        Input: '{"rawPath": "/manage-state"}'
+        Input: '{"action": "auto-shutdown-check"}'
 
 Outputs:
-  FunctionUrl:
-    Description: Public Lambda Function URL
-    Value: !GetAtt StateManagerFunctionUrl.FunctionUrl
+  ApiEndpoint:
+    Description: Base invoke URL for /api/v2/server
+    Value: !Sub "https://${ServerHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   ScheduleArn:
     Description: ARN of the EventBridge Scheduler schedule
     Value: !GetAtt UptimeSchedule.Arn
