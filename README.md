@@ -49,8 +49,13 @@ parameters below, then save your answers to `samconfig.toml` for future
 `ReadScope`       Scope required for `GET /api/v2/server`       `urn:cb:scope:minecraft:server:state#read`
 `WriteScope`      Scope required for `PUT /api/v2/server`       `urn:cb:scope:minecraft:server:state#write`
 `AudienceList`    Allowed `aud` values                          `mc-dash,mc-state-manager`
+`AppVersion`      Release version exposed via `/actuator/info`  `dev`
 
 After deploying, the stack outputs `ApiEndpoint`, the base URL to call.
+
+`AppVersion` is meant to be set by a CI job at deploy time
+(`sam deploy --parameter-overrides AppVersion=<version> ...`, merged with
+the rest of `parameter_overrides` in `samconfig.toml`), not edited by hand.
 
 ## Calling the API
 
@@ -115,6 +120,26 @@ both take time. Poll `GET` to watch `ec2.status` become `running` and then
 Returns `409` if `"up": true` is requested while the instance is still
 `stopping` (retry shortly). Returns `400` if the body is missing or `up`
 isn't a boolean.
+
+
+### `GET /actuator/info`
+
+Returns app name, version, and description. Requires a valid bearer token
+(any audience/scope accepted by the authorizer — no specific scope
+required), but is not scoped to `ReadScope`/`WriteScope`.
+
+```json
+{
+  "app": {
+    "name": "Minecraft Server State Manager",
+    "version": "1.2.0",
+    "description": "Starts, stops, and auto-shuts-down a Minecraft server running on an EC2 instance."
+  }
+}
+```
+
+`version` reflects whatever `AppVersion` was passed at the most recent
+deploy (see Parameters above) — `"dev"` for manual/local deploys.
 
 
 ## Operational note: redeploying and the schedule's toggle state
