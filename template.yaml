@@ -43,6 +43,13 @@ Parameters:
       Allowed `aud` values for the JWT authorizer (OR-matched — a token is
       valid if its `aud` matches any one entry). Add further values here
       later without invalidating tokens already using an existing audience.
+  AppVersion:
+    Type: String
+    Default: "dev"
+    Description: >
+      Release version exposed via GET /actuator/info. Intended to be set by
+      the CI job (`sam deploy --parameter-overrides AppVersion=<version>`)
+      that builds and deploys each release, not edited by hand.
 
 Globals:
   Function:
@@ -101,6 +108,12 @@ Resources:
             Auth:
               AuthorizationScopes:
                 - !Ref WriteScope
+        GetInfo:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /actuator/info
+            Method: get
       Environment:
         Variables:
           INSTANCE_ID: !Ref InstanceId
@@ -108,6 +121,7 @@ Resources:
           SERVER_IP: !Ref ServerIp
           QUERY_PORT: !Ref QueryPort
           SCHEDULE_ROLE: !GetAtt ScheduleInvocationRole.Arn
+          APP_VERSION: !Ref AppVersion
       Policies:
         - Statement:
             - Sid: DescribeAnyInstance

@@ -15,6 +15,7 @@ INSTANCE_ID = os.getenv("INSTANCE_ID")  # EC2 instance ID
 RULE_NAME = os.getenv("RULE_NAME")  # EventBridge Scheduler schedule name
 SERVER_IP = os.getenv("SERVER_IP")  # Minecraft server public IP or DNS
 QUERY_PORT = int(os.getenv("QUERY_PORT", 25565))  # Default to 25565 if not set
+APP_VERSION = os.getenv("APP_VERSION", "dev")  # Release version, set by CI at deploy time
 
 flex_window = { "Mode": "OFF" }
 
@@ -40,17 +41,21 @@ def lambda_handler(event, context):
     request_context = event.get("requestContext", {})
     http_context = request_context.get("http", {})
     method = http_context.get("method")
+    path = event.get("rawPath")
 
     _log(
         "invocation",
         trigger="http",
         method=method,
-        path=event.get("rawPath"),
+        path=path,
         sourceIp=http_context.get("sourceIp"),
         apiRequestId=request_context.get("requestId"),
         lambdaRequestId=context.aws_request_id,
         body=event.get("body") if method == "PUT" else None
     )
+
+    if method == "GET" and path == "/actuator/info":
+        return get_info()
 
     if method == "GET":
         return get_status()
@@ -120,6 +125,16 @@ def _status_payload(instance, players=_UNSET):
 
 def get_status():
     return _response(200, _status_payload(_describe_instance()))
+
+
+def get_info():
+    return _response(200, {
+        "app": {
+            "name": "Minecraft Server State Manager",
+            "version": APP_VERSION,
+            "description": "Starts, stops, and auto-shuts-down a Minecraft server running on an EC2 instance."
+        }
+    })
 
 
 def set_server_state(event, schedule_target):
