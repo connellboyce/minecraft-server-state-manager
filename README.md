@@ -5,6 +5,10 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
 
 - `GET || PUT /api/v2/server` are exposed via an API
   Gateway HTTP API, protected by a native JWT authorizer.
+- `GET || PUT || DELETE /api/v1/whitelist` and `GET /api/v1/ops` are exposed
+  the same way, backed by a separate `whitelist-manager` function that talks
+  to the instance over RCON (whitelist add/remove) and SSM Run Command
+  (whitelist/ops file reads).
 - The auto-shutdown watchdog is **not** publicly reachable — it's invoked
   directly by an EventBridge Scheduler schedule (IAM-authenticated, not
   HTTP), which polls the server every hour while it's running and stops it
@@ -16,6 +20,15 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
 - An EC2 instance running a Minecraft server, ideally with a fixed/known IP.
 - `query.enabled=true` (and optionally a custom `query.port`) set in that
   server's `server.properties`.
+- `enable-rcon=true` and `rcon.password` set to match the auto-generated
+  `RconPasswordSecret` value (Secrets Manager) — required for whitelist
+  add/remove. See [Wiring up RCON](#wiring-up-rcon) below.
+- The instance must be reachable via **SSM Run Command** — required for
+  reading `whitelist.json`/`ops.json`. The SSM Agent ships by default on
+  Amazon Linux/Ubuntu AMIs, but the **IAM instance profile does not** —
+  attach a role with `AmazonSSMManagedInstanceCore` to the instance, or
+  those two GET routes will fail. Check under Systems Manager → Fleet
+  Manager to confirm the instance shows as "Managed".
 - [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html)
   and the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
   both configured with credentials for the target AWS account.
@@ -23,10 +36,10 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
   local interpreter — the `mcstatus` dependency is pure Python, so an exact
   version match isn't required for a successful build).
 - An OAuth client registered with the authorization server
-  (`https://auth.connellboyce.com`) capable of obtaining a token with scope
-  `urn:cb:scope:minecraft:server:state#read` and/or
-  `urn:cb:scope:minecraft:server:state#write`, with an audience matching one
-  of `AudienceList` (default `mc-dash`, `mc-state-manager`).
+  (`https://auth.connellboyce.com`) capable of obtaining a token with the
+  scope(s) matching the route(s) it needs (see each route below), with an
+  audience matching one of `AudienceList` (default `mc-dash`,
+  `mc-state-manager`).
 
 ## Deploy
 
@@ -44,13 +57,35 @@ parameters below, then save your answers to `samconfig.toml` for future
 `InstanceId`      EC2 instance ID of the Minecraft server       *(required)*
 `ServerIp`        Public IP/DNS used to query server status     *(required)*
 `QueryPort`       Minecraft query port                          `25565`
+`RconPort`        Minecraft RCON port                           `25575`
+`ServerDir`       Absolute path to the server dir on the instance (holds `whitelist.json`/`ops.json`) *(required)*
 `ScheduleName`    Name of the EventBridge Scheduler schedule    `minecraft-uptime-check`
 `OidcIssuer`      OAuth authorization server issuer URL         `https://auth.connellboyce.com`
 `ReadScope`       Scope required for `GET /api/v2/server`       `urn:cb:scope:minecraft:server:state#read`
 `WriteScope`      Scope required for `PUT /api/v2/server`       `urn:cb:scope:minecraft:server:state#write`
+`WhitelistReadScope`  Scope required for `GET /api/v1/whitelist`         `urn:cb:scope:minecraft:server:whitelist#read`
+`WhitelistWriteScope` Scope required for `PUT`/`DELETE /api/v1/whitelist` `urn:cb:scope:minecraft:server:whitelist#write`
+`OpsReadScope`    Scope required for `GET /api/v1/ops`          `urn:cb:scope:minecraft:server:ops#read`
 `AudienceList`    Allowed `aud` values                          `mc-dash,mc-state-manager`
 
 After deploying, the stack outputs `ApiEndpoint`, the base URL to call.
+
+### Wiring up RCON
+
+`sam deploy` creates a Secrets Manager secret (`<stack-name>-rcon-password`)
+with a random 32-character value — that secret is the source of truth, not
+`server.properties`. After the first deploy:
+
+```bash
+aws secretsmanager get-secret-value \
+  --secret-id <stack-name>-rcon-password \
+  --query SecretString --output text
+```
+
+Paste that value into `rcon.password` in `server.properties` alongside
+`enable-rcon=true`, then restart the Minecraft process. If you ever rotate
+the secret, repeat this step — the Lambda always reads the current secret
+value, but the running server only picks up `server.properties` on restart.
 
 ## Calling the API
 
@@ -115,6 +150,51 @@ both take time. Poll `GET` to watch `ec2.status` become `running` and then
 Returns `409` if `"up": true` is requested while the instance is still
 `stopping` (retry shortly). Returns `400` if the body is missing or `up`
 isn't a boolean.
+
+
+## Whitelist and ops
+
+All four routes below return `503` if the EC2 instance isn't `running` —
+RCON and SSM Run Command both need the instance (and, for RCON, the
+Minecraft process) up.
+
+### `GET /api/v1/whitelist`
+
+Reads `whitelist.json` off the instance via SSM Run Command. Requires
+`WhitelistReadScope`.
+
+```json
+{ "whitelist": [{ "uuid": "...", "name": "Steve" }] }
+```
+
+### `PUT /api/v1/whitelist`
+
+Adds a player via RCON `whitelist add <username>`. Requires
+`WhitelistWriteScope`.
+
+Request body:
+```json
+{ "username": "Steve" }
+```
+
+`username` must match Minecraft's actual username charset
+(`[A-Za-z0-9_]{1,16}`) — anything else is rejected with `400` before it ever
+reaches RCON.
+
+### `DELETE /api/v1/whitelist`
+
+Removes a player via RCON `whitelist remove <username>`. Requires
+`WhitelistWriteScope`. Same body shape and validation as `PUT`.
+
+### `GET /api/v1/ops`
+
+Reads `ops.json` off the instance via SSM Run Command. Requires
+`OpsReadScope`. There's no RCON equivalent for this — vanilla only has
+`op`/`deop`, no `op list` — so this route is file-read only, and read-only.
+
+```json
+{ "ops": [{ "uuid": "...", "name": "Steve", "level": 4, "bypassesPlayerLimit": false }] }
+```
 
 
 ## Operational note: redeploying and the schedule's toggle state

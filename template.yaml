@@ -16,6 +16,17 @@ Parameters:
     Type: Number
     Default: 25565
     Description: Minecraft server query port (requires query.enabled=true in server.properties).
+  RconPort:
+    Type: Number
+    Default: 25575
+    Description: Minecraft RCON port (requires enable-rcon=true and rcon.password set to the generated RconPasswordSecret value in server.properties).
+  ServerDir:
+    Type: String
+    Description: >
+      Absolute path to the Minecraft server's working directory on the EC2
+      instance (where whitelist.json/ops.json live). Read via SSM Run
+      Command, so the instance needs the SSM Agent and an instance profile
+      with SSM permissions (e.g. AmazonSSMManagedInstanceCore) attached.
   ScheduleName:
     Type: String
     Default: minecraft-uptime-check
@@ -36,6 +47,18 @@ Parameters:
     Type: String
     Default: "urn:cb:scope:minecraft:server:state#write"
     Description: Required scope for PUT /api/v2/server.
+  WhitelistReadScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:server:whitelist#read"
+    Description: Required scope for GET /api/v1/whitelist.
+  WhitelistWriteScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:server:whitelist#write"
+    Description: Required scope for PUT/DELETE /api/v1/whitelist.
+  OpsReadScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:server:ops#read"
+    Description: Required scope for GET /api/v1/ops.
   AudienceList:
     Type: CommaDelimitedList
     Default: "mc-dash,mc-state-manager"
@@ -133,6 +156,92 @@ Resources:
               Condition:
                 StringEquals:
                   iam:PassedToService: scheduler.amazonaws.com
+
+  RconPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}-rcon-password"
+      Description: >
+        RCON password for the Minecraft server. Copy the generated value into
+        rcon.password in server.properties (alongside enable-rcon=true) —
+        this secret is the source of truth, not the other way around.
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  WhitelistManagerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-whitelist-manager"
+      CodeUri: functions/whitelist_manager/
+      Handler: app.lambda_handler
+      Timeout: 20
+      Events:
+        GetWhitelist:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v1/whitelist
+            Method: get
+            Auth:
+              AuthorizationScopes:
+                - !Ref WhitelistReadScope
+        AddToWhitelist:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v1/whitelist
+            Method: put
+            Auth:
+              AuthorizationScopes:
+                - !Ref WhitelistWriteScope
+        RemoveFromWhitelist:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v1/whitelist
+            Method: delete
+            Auth:
+              AuthorizationScopes:
+                - !Ref WhitelistWriteScope
+        GetOps:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v1/ops
+            Method: get
+            Auth:
+              AuthorizationScopes:
+                - !Ref OpsReadScope
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref InstanceId
+          SERVER_IP: !Ref ServerIp
+          RCON_PORT: !Ref RconPort
+          RCON_SECRET_ARN: !Ref RconPasswordSecret
+          SERVER_DIR: !Ref ServerDir
+      Policies:
+        - Statement:
+            - Sid: DescribeAnyInstance
+              Effect: Allow
+              Action: ec2:DescribeInstances
+              Resource: "*"
+            - Sid: ReadRconPassword
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref RconPasswordSecret
+            - Sid: RunShellScriptOnThisInstanceOnly
+              Effect: Allow
+              Action: ssm:SendCommand
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"
+            - Sid: ReadCommandInvocationResults
+              Effect: Allow
+              Action:
+                - ssm:GetCommandInvocation
+                - ssm:ListCommandInvocations
+              Resource: "*"
 
   ScheduleInvocationRole:
     Type: AWS::IAM::Role
