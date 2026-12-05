@@ -5,6 +5,9 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 from mcstatus import JavaServer
+from profiles import authorize
+
+import discord_alerts
 
 # Initialize AWS clients
 ec2 = boto3.client('ec2')
@@ -52,11 +55,22 @@ def lambda_handler(event, context):
         body=event.get("body") if method == "PUT" else None
     )
 
+    claims = request_context.get("authorizer", {}).get("jwt", {}).get("claims", {})
+    sub = claims.get("sub")
+    profile = authorize(sub)
+    if profile is None:
+        _log("authorization_denied", sub=sub)
+        return _response(403, {"error": "Your account is not authorized to manage this server."})
+
+    # Name shown in alerts: the linked Minecraft username, falling back to the
+    # login username from the token, then the sub itself.
+    actor = profile.mc_username or claims.get("username") or sub
+
     if method == "GET":
         return get_status()
 
     if method == "PUT":
-        return set_server_state(event, schedule_target)
+        return set_server_state(event, schedule_target, actor)
 
     return _response(400, {"error": "Unsupported method."})
 
@@ -95,6 +109,8 @@ def _uptime_seconds(instance):
 
 _UNSET = object()
 
+_UP_STATES = ("pending", "running", "stopping")
+
 
 def _status_payload(instance, players=_UNSET):
     # EC2 lifecycle and Minecraft reachability are independent facts about the world —
@@ -113,7 +129,10 @@ def _status_payload(instance, players=_UNSET):
             "status": ec2_state,
             "instanceType": instance.get("InstanceType"),
             "availabilityZone": instance.get("Placement", {}).get("AvailabilityZone"),
-            "uptimeSeconds": _uptime_seconds(instance) if ec2_state == "running" else 0
+            # LaunchTime is kept after a stop, so only report uptime until the
+            # instance is fully down. While `stopping` it's the length of the
+            # run being ended.
+            "uptimeSeconds": _uptime_seconds(instance) if ec2_state in _UP_STATES else 0
         }
     }
 
@@ -122,7 +141,7 @@ def get_status():
     return _response(200, _status_payload(_describe_instance()))
 
 
-def set_server_state(event, schedule_target):
+def set_server_state(event, schedule_target, actor):
     try:
         payload = json.loads(event.get("body") or "{}")
         desired_up = payload["up"]
@@ -132,11 +151,11 @@ def set_server_state(event, schedule_target):
         return _response(400, {"error": "Body must be JSON with a boolean 'up' field."})
 
     if desired_up:
-        return start_server(schedule_target)
-    return stop_server(schedule_target)
+        return start_server(schedule_target, actor)
+    return stop_server(schedule_target, actor)
 
 
-def start_server(schedule_target):
+def start_server(schedule_target, actor):
     instance = _describe_instance()
     state = instance['State']['Name']
 
@@ -151,16 +170,26 @@ def start_server(schedule_target):
     _log("schedule_update", desiredState="ENABLED", startDate=start_date)
     scheduler.update_schedule(Name=RULE_NAME, State='ENABLED', FlexibleTimeWindow=flex_window, ScheduleExpression="rate(1 hour)", StartDate=start_date, Target=schedule_target)
 
+    # Only alert on a real transition, not a start request for a server that's already up.
+    if state == "stopped":
+        discord_alerts.notify_started(actor)
+
     return _response(200, _status_payload(_describe_instance()))
 
 
-def stop_server(schedule_target):
+def stop_server(schedule_target, actor):
     instance = _describe_instance()
-    _log("ec2_stop_instances", reason="explicit_stop_request", uptimeSeconds=_uptime_seconds(instance))
+    state = instance['State']['Name']
+    uptime = _uptime_seconds(instance)
+    _log("ec2_stop_instances", reason="explicit_stop_request", uptimeSeconds=uptime)
     ec2.stop_instances(InstanceIds=[INSTANCE_ID])
 
     _log("schedule_update", desiredState="DISABLED")
     scheduler.update_schedule(Name=RULE_NAME, State='DISABLED', FlexibleTimeWindow=flex_window, ScheduleExpression="rate(1 hour)", Target=schedule_target)
+
+    # Only alert on a real transition, not a stop request for a server that's already down.
+    if state in ("pending", "running"):
+        discord_alerts.notify_stopped(actor, uptime)
 
     return _response(200, _status_payload(_describe_instance()))
 
@@ -186,6 +215,8 @@ def auto_shutdown_check(schedule_target):
         # Disable EventBridge schedule
         _log("schedule_update", desiredState="DISABLED")
         scheduler.update_schedule(Name=RULE_NAME, State='DISABLED', FlexibleTimeWindow=flex_window, ScheduleExpression="rate(1 hour)", Target=schedule_target)
+
+        discord_alerts.notify_stopped(discord_alerts.AUTOMATION_ACTOR, uptime)
 
         return _response(200, _status_payload(_describe_instance()))
 
