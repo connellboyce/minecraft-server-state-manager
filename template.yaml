@@ -36,6 +36,14 @@ Parameters:
     Type: String
     Default: "urn:cb:scope:minecraft:server:state#write"
     Description: Required scope for PUT /api/v2/server.
+  DiscordWebhookParam:
+    Type: String
+    Default: /minecraft-state-manager/discord-cb-alerts-webhook-url
+    AllowedPattern: "^/.+"
+    Description: >
+      Name of the SSM SecureString parameter holding the Discord webhook URL
+      for start/stop alerts. Created by hand outside this stack (CloudFormation
+      can't create SecureString parameters); the value never appears here.
   AudienceList:
     Type: CommaDelimitedList
     Default: "mc-dash,mc-state-manager"
@@ -62,6 +70,38 @@ Resources:
     Metadata:
       BuildMethod: python3.13
 
+  ProfilesLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-profiles"
+      ContentUri: layers/profiles
+      CompatibleRuntimes:
+        - python3.13
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+
+  # User profiles keyed by OIDC `sub`. Only users whose profile has
+  # whitelisted = true (a DynamoDB BOOL) may call the server API.
+  # Retained on stack delete or replacement: items are entered by hand for
+  # now, so losing the table would lose that data.
+  ProfilesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: minecraft-server-profiles
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: sub
+          AttributeType: S
+      KeySchema:
+        - AttributeName: sub
+          KeyType: HASH
+
   ServerHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -82,6 +122,7 @@ Resources:
       Handler: app.lambda_handler
       Layers:
         - !Ref McStatusLayer
+        - !Ref ProfilesLayer
       Events:
         GetServerState:
           Type: HttpApi
@@ -108,6 +149,8 @@ Resources:
           SERVER_IP: !Ref ServerIp
           QUERY_PORT: !Ref QueryPort
           SCHEDULE_ROLE: !GetAtt ScheduleInvocationRole.Arn
+          PROFILES_TABLE: !Ref ProfilesTable
+          DISCORD_WEBHOOK_PARAM: !Ref DiscordWebhookParam
       Policies:
         - Statement:
             - Sid: DescribeAnyInstance
@@ -133,6 +176,14 @@ Resources:
               Condition:
                 StringEquals:
                   iam:PassedToService: scheduler.amazonaws.com
+            - Sid: ReadProfiles
+              Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt ProfilesTable.Arn
+            - Sid: ReadDiscordWebhookUrl
+              Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DiscordWebhookParam}"
 
   ScheduleInvocationRole:
     Type: AWS::IAM::Role
@@ -179,3 +230,6 @@ Outputs:
   ScheduleArn:
     Description: ARN of the EventBridge Scheduler schedule
     Value: !GetAtt UptimeSchedule.Arn
+  ProfilesTableName:
+    Description: Name of the DynamoDB table holding user profiles
+    Value: !Ref ProfilesTable

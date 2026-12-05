@@ -5,6 +5,9 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
 
 - `GET || PUT /api/v2/server` are exposed via an API
   Gateway HTTP API, protected by a native JWT authorizer.
+- Beyond a valid token, the caller must have a **whitelisted profile** in the
+  `minecraft-server-profiles` DynamoDB table, keyed by the token's `sub`
+  claim. See [Authorizing users](#authorizing-users).
 - The auto-shutdown watchdog is **not** publicly reachable — it's invoked
   directly by an EventBridge Scheduler schedule (IAM-authenticated, not
   HTTP), which polls the server every hour while it's running and stops it
@@ -49,14 +52,56 @@ parameters below, then save your answers to `samconfig.toml` for future
 `ReadScope`       Scope required for `GET /api/v2/server`       `urn:cb:scope:minecraft:server:state#read`
 `WriteScope`      Scope required for `PUT /api/v2/server`       `urn:cb:scope:minecraft:server:state#write`
 `AudienceList`    Allowed `aud` values                          `mc-dash,mc-state-manager`
+`DiscordWebhookParam` SSM SecureString holding the Discord webhook URL `/minecraft-state-manager/discord-cb-alerts-webhook-url`
 
-After deploying, the stack outputs `ApiEndpoint`, the base URL to call.
+After deploying, the stack outputs `ApiEndpoint`, the base URL to call, and
+`ProfilesTableName`.
+
+## Authorizing users
+
+A valid token alone isn't enough to call the server API. The caller's
+`sub` claim must also match a profile in the `minecraft-server-profiles`
+table with `whitelisted` set to `true`. Anyone else gets `403`.
+
+The table starts empty, so **every request is rejected until you add a
+profile**. For now, profiles are added by hand:
+
+```bash
+aws dynamodb put-item \
+  --table-name minecraft-server-profiles \
+  --item '{
+    "sub":         {"S": "<sub claim from the user'\''s token>"},
+    "mcUuid":      {"S": "<Minecraft account UUID>"},
+    "mcUsername":  {"S": "<Minecraft username>"},
+    "whitelisted": {"BOOL": true},
+    "linkedAt":    {"S": "2026-12-04T00:00:00Z"}
+  }'
+```
+
+`whitelisted` must be a DynamoDB `BOOL`. A string `"true"` is treated as
+not whitelisted. To revoke access, set it to `false` or delete the item;
+the check uses a strongly consistent read, so it takes effect on the next
+request.
+
+Only `sub` and `whitelisted` are used today. `mcUuid`, `mcUsername` and
+`linkedAt` are stored for the account-linking APIs planned later.
+
+The table has deletion protection and point-in-time recovery enabled, and
+is retained if the stack is deleted. Because its name is fixed, deploying
+the stack again after a delete fails until the retained table is removed
+or imported.
+
+All table access goes through the shared `profiles` package in
+`layers/profiles/`, deployed as a Lambda layer. Functions call
+`profiles.is_authorized(sub)` and never read the table directly.
 
 ## Calling the API
 
 Both routes require `Authorization: Bearer <token>`, where the token is
 issued by `OidcIssuer`, has an `aud` matching one of `AudienceList`, and
-carries the scope required for that route.
+carries the scope required for that route. The token's `sub` must also
+belong to a whitelisted profile (see [Authorizing users](#authorizing-users)),
+or the request is rejected with `403`.
 
 Both routes return the same payload shape, which deliberately keeps EC2's
 lifecycle state and Minecraft's actual reachability as two independent
@@ -88,8 +133,9 @@ facts — one doesn't imply the other:
   checking otherwise), so `minecraft.up` is always `false`/`players: 0` for
   any other EC2 state.
 - `minecraft.players` is always an int (never `null`).
-- `ec2.uptimeSeconds` reflects time since the instance's current `running`
-  state began; `0` when not running.
+- `ec2.uptimeSeconds` is the time since the instance last started. It keeps
+  counting while the instance is `stopping`, so a stop response shows how
+  long that run lasted, and drops to `0` once the instance is `stopped`.
 
 
 ### `GET /api/v2/server`
@@ -115,6 +161,35 @@ both take time. Poll `GET` to watch `ec2.status` become `running` and then
 Returns `409` if `"up": true` is requested while the instance is still
 `stopping` (retry shortly). Returns `400` if the body is missing or `up`
 isn't a boolean.
+
+
+## Discord alerts
+
+When the server starts or stops, the function posts an embed to a Discord
+webhook: "Your Minecraft Server is up!" or "Your Minecraft Server is
+sleeping!", with who made the change and a timestamp. A user's change shows
+their profile's `mcUsername` (falling back to the token's `username` claim,
+then `sub`); the hourly auto-shutdown shows `AWS EventBridge`. Stop alerts
+also show how long the server was up, as `Xh Ym Zs`.
+
+Alerts are only sent for real transitions: starting a server that was
+`stopped`, or stopping one that was `pending`/`running`. Changes made
+outside this app (EC2 console, crashes) don't send alerts.
+
+The webhook URL is a secret, so it lives in an SSM Parameter Store
+`SecureString` (free standard tier, AWS managed `aws/ssm` key) that you
+create once by hand. CloudFormation can't create `SecureString` parameters:
+
+```bash
+aws ssm put-parameter --region us-east-1 \
+  --name /minecraft-state-manager/discord-cb-alerts-webhook-url \
+  --type SecureString \
+  --value 'https://discord.com/api/webhooks/...'
+```
+
+The function reads it on first use and caches it. Alerting is best-effort:
+if the parameter or Discord is unavailable, the failure is logged as
+`discord_alert_failed` and the start/stop request still succeeds.
 
 
 ## Operational note: redeploying and the schedule's toggle state
