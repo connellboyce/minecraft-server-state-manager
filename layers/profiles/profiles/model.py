@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -23,3 +23,24 @@ class Profile:
             whitelisted=item.get("whitelisted") is True,
             linked_at=item.get("linkedAt"),
         )
+
+    def to_item(self) -> Dict[str, Any]:
+        """The DynamoDB item for this profile. Unset optional fields are left out."""
+        item = {
+            "sub": self.sub,
+            "mcUuid": self.mc_uuid,
+            "mcUsername": self.mc_username,
+            "whitelisted": self.whitelisted,
+            "linkedAt": self.linked_at,
+        }
+        return {key: value for key, value in item.items() if value is not None}
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The API representation of this profile. Every field is always present."""
+        return {
+            "sub": self.sub,
+            "mcUuid": self.mc_uuid,
+            "mcUsername": self.mc_username,
+            "whitelisted": self.whitelisted,
+            "linkedAt": self.linked_at,
+        }

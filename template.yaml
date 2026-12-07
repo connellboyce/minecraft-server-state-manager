@@ -36,13 +36,21 @@ Parameters:
     Type: String
     Default: "urn:cb:scope:minecraft:server:state#write"
     Description: Required scope for PUT /api/v2/server.
+  ProfileReadScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:profile#read"
+    Description: Required scope for GET /api/v2/profile.
+  ProfileWriteScope:
+    Type: String
+    Default: "urn:cb:scope:minecraft:profile#write"
+    Description: Required scope for POST /api/v2/profile.
   DiscordWebhookParam:
     Type: String
     Default: /minecraft-state-manager/discord-cb-alerts-webhook-url
     AllowedPattern: "^/.+"
     Description: >
       Name of the SSM SecureString parameter holding the Discord webhook URL
-      for start/stop alerts. Created by hand outside this stack (CloudFormation
+      for start/stop and new-profile alerts. Created by hand outside this stack (CloudFormation
       can't create SecureString parameters); the value never appears here.
   AudienceList:
     Type: CommaDelimitedList
@@ -81,8 +89,22 @@ Resources:
     Metadata:
       BuildMethod: python3.13
 
+  DiscordAlertsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-discord-alerts"
+      ContentUri: layers/discord_alerts
+      CompatibleRuntimes:
+        - python3.13
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+
   # User profiles keyed by OIDC `sub`. Only users whose profile has
   # whitelisted = true (a DynamoDB BOOL) may call the server API.
+  # Each linked Minecraft account also has a lock item keyed
+  # "MCUUID#<uuid>" (written in the same transaction as the profile) so an
+  # mcUuid can be linked to at most one sub. See layers/profiles.
   # Retained on stack delete or replacement: items are entered by hand for
   # now, so losing the table would lose that data.
   ProfilesTable:
@@ -123,6 +145,7 @@ Resources:
       Layers:
         - !Ref McStatusLayer
         - !Ref ProfilesLayer
+        - !Ref DiscordAlertsLayer
       Events:
         GetServerState:
           Type: HttpApi
@@ -185,6 +208,53 @@ Resources:
               Action: ssm:GetParameter
               Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DiscordWebhookParam}"
 
+  ProfileManagerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-profile-manager"
+      CodeUri: functions/profile_manager/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref ProfilesLayer
+        - !Ref DiscordAlertsLayer
+      Events:
+        GetProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v2/profile
+            Method: get
+            Auth:
+              AuthorizationScopes:
+                - !Ref ProfileReadScope
+        LinkProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ServerHttpApi
+            Path: /api/v2/profile
+            Method: post
+            Auth:
+              AuthorizationScopes:
+                - !Ref ProfileWriteScope
+      Environment:
+        Variables:
+          PROFILES_TABLE: !Ref ProfilesTable
+          DISCORD_WEBHOOK_PARAM: !Ref DiscordWebhookParam
+      Policies:
+        - Statement:
+            # PutItem covers both conditional puts in the link transaction
+            # (TransactWriteItems is authorized per item action).
+            - Sid: ReadAndLinkProfiles
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt ProfilesTable.Arn
+            - Sid: ReadDiscordWebhookUrl
+              Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DiscordWebhookParam}"
+
   ScheduleInvocationRole:
     Type: AWS::IAM::Role
     Properties:
@@ -225,7 +295,7 @@ Resources:
 
 Outputs:
   ApiEndpoint:
-    Description: Base invoke URL for /api/v2/server
+    Description: Base invoke URL for /api/v2/server and /api/v2/profile
     Value: !Sub "https://${ServerHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   ScheduleArn:
     Description: ARN of the EventBridge Scheduler schedule

@@ -1,0 +1,20 @@
+info:
+  name: Link Profile
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{global.base-url.mc-server-state-manager}}/api/v2/profile"
+  headers:
+    - name: X-Minecraft-Token
+      value: <minecraft-token>
+  auth:
+    type: bearer
+    token: <token>
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
