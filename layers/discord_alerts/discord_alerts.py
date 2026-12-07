@@ -17,7 +17,7 @@ import boto3
 EMBED_COLOR = 0x417505
 TITLE_STARTED = "Your Minecraft Server is up!"
 TITLE_STOPPED = "Your Minecraft Server is sleeping!"
-TITLE_PROFILE_LINKED = "New player waiting to be whitelisted!"
+TITLE_PROFILE_LINKED = "New player account linked!"
 AUTOMATION_ACTOR = "AWS EventBridge"
 
 _TIMEOUT_SECONDS = 3
@@ -71,7 +71,7 @@ def build_profile_linked_embed(mc_username, mc_uuid, cb_user, now=None):
     description = (
         f"**Minecraft username:**\n{mc_username}"
         f"\n\n**Minecraft UUID:**\n{mc_uuid}"
-        f"\n\n**Linked by:**\n{cb_user}"
+        f"\n\n**Linked to:**\n{cb_user}"
     )
     return {
         "title": TITLE_PROFILE_LINKED,

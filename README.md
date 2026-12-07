@@ -271,12 +271,14 @@ they haven't linked one.
 
 When the server starts or stops, the function posts an embed to a Discord
 webhook: "Your Minecraft Server is up!" or "Your Minecraft Server is
-sleeping!", with who made the change and a timestamp. When a user links a
-profile, it posts "New player waiting to be whitelisted!" with their
-Minecraft username and UUID and their CB username (or `sub`). A user's change shows
+sleeping!", with who made the change and a timestamp. A user's change shows
 their profile's `mcUsername` (falling back to the token's `username` claim,
 then `sub`); the hourly auto-shutdown shows `AWS EventBridge`. Stop alerts
 also show how long the server was up, as `Xh Ym Zs`.
+
+When a user links a profile, it posts "New player account linked!" with the
+Minecraft username and UUID, and the CB account it was linked to (the
+token's `username` claim, falling back to `sub`).
 
 Alerts are only sent for real transitions: starting a server that was
 `stopped`, or stopping one that was `pending`/`running`. Changes made
