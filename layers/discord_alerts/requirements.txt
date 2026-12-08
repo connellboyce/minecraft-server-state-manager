@@ -1,0 +1,2 @@
+# No third-party dependencies: boto3 is provided by the Lambda runtime.
+# This file exists so `sam build` treats the layer as a Python package.

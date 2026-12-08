@@ -8,6 +8,8 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
 - Beyond a valid token, the caller must have a **whitelisted profile** in the
   `minecraft-server-profiles` DynamoDB table, keyed by the token's `sub`
   claim. See [Authorizing users](#authorizing-users).
+- `GET || POST /api/v2/profile` let a user link their Minecraft account to
+  their profile and read it back. See [Linking a profile](#linking-a-profile).
 - The auto-shutdown watchdog is **not** publicly reachable — it's invoked
   directly by an EventBridge Scheduler schedule (IAM-authenticated, not
   HTTP), which polls the server every hour while it's running and stops it
@@ -28,8 +30,10 @@ server running on an EC2 instance, fronted by a JWT-authenticated API.
 - An OAuth client registered with the authorization server
   (`https://auth.connellboyce.com`) capable of obtaining a token with scope
   `urn:cb:scope:minecraft:server:state#read` and/or
-  `urn:cb:scope:minecraft:server:state#write`, with an audience matching one
-  of `AudienceList` (default `mc-dash`, `mc-state-manager`).
+  `urn:cb:scope:minecraft:server:state#write` (server API), and
+  `urn:cb:scope:minecraft:profile#read` and/or
+  `urn:cb:scope:minecraft:profile#write` (profile API), with an audience
+  matching one of `AudienceList` (default `mc-dash`, `mc-state-manager`).
 
 ## Deploy
 
@@ -51,8 +55,10 @@ parameters below, then save your answers to `samconfig.toml` for future
 `OidcIssuer`      OAuth authorization server issuer URL         `https://auth.connellboyce.com`
 `ReadScope`       Scope required for `GET /api/v2/server`       `urn:cb:scope:minecraft:server:state#read`
 `WriteScope`      Scope required for `PUT /api/v2/server`       `urn:cb:scope:minecraft:server:state#write`
+`ProfileReadScope`  Scope required for `GET /api/v2/profile`    `urn:cb:scope:minecraft:profile#read`
+`ProfileWriteScope` Scope required for `POST /api/v2/profile`   `urn:cb:scope:minecraft:profile#write`
 `AudienceList`    Allowed `aud` values                          `mc-dash,mc-state-manager`
-`DiscordWebhookParam` SSM SecureString holding the Discord webhook URL `/minecraft-state-manager/discord-cb-alerts-webhook-url`
+`DiscordWebhookParam` SSM SecureString holding the Discord webhook URL (all alerts) `/minecraft-state-manager/discord-cb-alerts-webhook-url`
 
 After deploying, the stack outputs `ApiEndpoint`, the base URL to call, and
 `ProfilesTableName`.
@@ -63,28 +69,78 @@ A valid token alone isn't enough to call the server API. The caller's
 `sub` claim must also match a profile in the `minecraft-server-profiles`
 table with `whitelisted` set to `true`. Anyone else gets `403`.
 
-The table starts empty, so **every request is rejected until you add a
-profile**. For now, profiles are added by hand:
+Profiles are created by the user through
+[`POST /api/v2/profile`](#post-apiv2profile), always with `whitelisted`
+set to `false`, and a Discord alert lets you know someone is waiting. To
+grant access, set it to `true`:
+
+```bash
+aws dynamodb update-item \
+  --table-name minecraft-server-profiles \
+  --key '{"sub": {"S": "<sub claim from the user'\''s token>"}}' \
+  --update-expression "SET whitelisted = :t" \
+  --condition-expression "attribute_exists(mcUuid)" \
+  --expression-attribute-values '{":t": {"BOOL": true}}'
+```
+
+`whitelisted` must be a DynamoDB `BOOL`. A string `"true"` is treated as
+not whitelisted. To revoke access, set it to `false`; the check uses a
+strongly consistent read, so it takes effect on the next request.
+
+### Lock items: one Minecraft account per user
+
+Alongside each profile, the table holds a **lock item** for its Minecraft
+account:
+
+```
+sub: "<user's sub>"                mcUuid, mcUsername, whitelisted, linkedAt   <- profile
+sub: "MCUUID#<dashed mcUuid>"      ownerSub: "<user's sub>"                    <- lock
+```
+
+DynamoDB only enforces uniqueness on primary keys, so the lock item is what
+stops a Minecraft account from being linked to more than one user. Linking
+writes both items in one transaction, each only if its key doesn't exist
+yet. Lock items aren't profiles: the `profiles` package never returns them
+and `authorize()` refuses any `sub` starting with `MCUUID#`.
+
+`mcUuid` is always stored dashed and lowercase
+(`069a79f4-44e9-4726-a5be-fca90e38aaf5`), and the lock key must use the same
+form.
+
+**Adding a profile by hand** (rather than through the API) must write both
+items together:
+
+```bash
+aws dynamodb transact-write-items --transact-items '[
+  {"Put": {"TableName": "minecraft-server-profiles",
+           "ConditionExpression": "attribute_not_exists(#s)",
+           "ExpressionAttributeNames": {"#s": "sub"},
+           "Item": {"sub":         {"S": "<sub>"},
+                    "mcUuid":      {"S": "<dashed lowercase UUID>"},
+                    "mcUsername":  {"S": "<Minecraft username>"},
+                    "whitelisted": {"BOOL": true},
+                    "linkedAt":    {"S": "2026-12-04T00:00:00Z"}}}},
+  {"Put": {"TableName": "minecraft-server-profiles",
+           "ConditionExpression": "attribute_not_exists(#s)",
+           "ExpressionAttributeNames": {"#s": "sub"},
+           "Item": {"sub":      {"S": "MCUUID#<dashed lowercase UUID>"},
+                    "ownerSub": {"S": "<sub>"}}}}
+]'
+```
+
+**Profiles added before lock items existed** each need their lock item
+written once (check that their `mcUuid` is dashed and lowercase first):
 
 ```bash
 aws dynamodb put-item \
   --table-name minecraft-server-profiles \
-  --item '{
-    "sub":         {"S": "<sub claim from the user'\''s token>"},
-    "mcUuid":      {"S": "<Minecraft account UUID>"},
-    "mcUsername":  {"S": "<Minecraft username>"},
-    "whitelisted": {"BOOL": true},
-    "linkedAt":    {"S": "2026-12-04T00:00:00Z"}
-  }'
+  --condition-expression "attribute_not_exists(#s)" \
+  --expression-attribute-names '{"#s": "sub"}' \
+  --item '{"sub": {"S": "MCUUID#<dashed lowercase UUID>"}, "ownerSub": {"S": "<sub>"}}'
 ```
 
-`whitelisted` must be a DynamoDB `BOOL`. A string `"true"` is treated as
-not whitelisted. To revoke access, set it to `false` or delete the item;
-the check uses a strongly consistent read, so it takes effect on the next
-request.
-
-Only `sub` and `whitelisted` are used today. `mcUuid`, `mcUsername` and
-`linkedAt` are stored for the account-linking APIs planned later.
+To remove a profile entirely, delete both its item and its lock item, or
+the Minecraft account stays locked to that user.
 
 The table has deletion protection and point-in-time recovery enabled, and
 is retained if the stack is deleted. Because its name is fixed, deploying
@@ -93,17 +149,18 @@ or imported.
 
 All table access goes through the shared `profiles` package in
 `layers/profiles/`, deployed as a Lambda layer. Functions call
-`profiles.is_authorized(sub)` and never read the table directly.
+`profiles.authorize(sub)` or `ProfileRepository` and never touch the table
+directly.
 
 ## Calling the API
 
-Both routes require `Authorization: Bearer <token>`, where the token is
+Both server routes require `Authorization: Bearer <token>`, where the token is
 issued by `OidcIssuer`, has an `aud` matching one of `AudienceList`, and
 carries the scope required for that route. The token's `sub` must also
 belong to a whitelisted profile (see [Authorizing users](#authorizing-users)),
 or the request is rejected with `403`.
 
-Both routes return the same payload shape, which deliberately keeps EC2's
+Both server routes return the same payload shape, which deliberately keeps EC2's
 lifecycle state and Minecraft's actual reachability as two independent
 facts — one doesn't imply the other:
 
@@ -163,6 +220,53 @@ Returns `409` if `"up": true` is requested while the instance is still
 isn't a boolean.
 
 
+## Linking a profile
+
+Both profile routes act on the caller's own profile, identified by the
+`sub` claim of their CB token. Neither requires a whitelisted profile.
+Responses use this shape:
+
+```json
+{
+  "sub": "a1b2c3...",
+  "mcUuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+  "mcUsername": "Notch",
+  "whitelisted": false,
+  "linkedAt": "2026-12-07T19:50:58Z"
+}
+```
+
+### `POST /api/v2/profile`
+
+Links the caller's CB account to a Minecraft account. Requires
+`ProfileWriteScope`, and two tokens:
+
+- `Authorization: Bearer <CB token>`, validated by API Gateway like the
+  server routes.
+- `X-Minecraft-Token: <Minecraft access token>`, the token from Minecraft
+  services' `login_with_xbox`. It's validated by calling
+  `GET https://api.minecraftservices.com/minecraft/profile` with it, and the
+  stored `mcUuid` and `mcUsername` come from that response, never from the
+  client.
+
+No request body. Returns `201` with the new profile, always with
+`whitelisted: false`, and sends a Discord alert.
+
+| Status | Meaning |
+|---|---|
+| `400` | `X-Minecraft-Token` is missing |
+| `401` | Minecraft services rejected the Minecraft token (invalid or expired) |
+| `403` | The Microsoft account doesn't own Minecraft: Java Edition |
+| `409` | The caller already has a profile, or the Minecraft account is linked to another user (the `error` message says which) |
+| `502` | Minecraft services failed or timed out |
+| `503` | Minecraft services are rate limiting |
+
+### `GET /api/v2/profile`
+
+Returns the caller's profile. Requires `ProfileReadScope`. Returns `404` if
+they haven't linked one.
+
+
 ## Discord alerts
 
 When the server starts or stops, the function posts an embed to a Discord
@@ -171,6 +275,10 @@ sleeping!", with who made the change and a timestamp. A user's change shows
 their profile's `mcUsername` (falling back to the token's `username` claim,
 then `sub`); the hourly auto-shutdown shows `AWS EventBridge`. Stop alerts
 also show how long the server was up, as `Xh Ym Zs`.
+
+When a user links a profile, it posts "New player account linked!" with the
+Minecraft username and UUID, and the CB account it was linked to (the
+token's `username` claim, falling back to `sub`).
 
 Alerts are only sent for real transitions: starting a server that was
 `stopped`, or stopping one that was `pending`/`running`. Changes made
@@ -189,7 +297,8 @@ aws ssm put-parameter --region us-east-1 \
 
 The function reads it on first use and caches it. Alerting is best-effort:
 if the parameter or Discord is unavailable, the failure is logged as
-`discord_alert_failed` and the start/stop request still succeeds.
+`discord_alert_failed` and the request that triggered it still succeeds.
+The alert code lives in `layers/discord_alerts/`, shared by both functions.
 
 
 ## Operational note: redeploying and the schedule's toggle state
